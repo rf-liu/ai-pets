@@ -2,11 +2,37 @@ import {trajectorySummaries} from './gemini-usage.mjs';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {AdaptivePoller,createHostCheck,bindMonitorLifetime} from './host-activity.mjs';
-import {fullyIdle,readTaskEnd,activeDescendantRoots} from './gemini-task-end.mjs';
+import {
+  DEFAULT_DESKTOP_CONVERSATIONS_ROOT,
+  DEFAULT_SUMMARY_DB,
+  activeDescendantRoots,
+  fullyIdle,
+  localCompletionSummaries,
+  readTaskEnd
+} from './gemini-task-end.mjs';
 import {ChangeGate} from './change-gate.mjs';
-import os from 'node:os';
-import path from 'node:path';
-export function geminiCompletionScan({readSummaries=trajectorySummaries,readEnd=readTaskEnd,
+
+export function createCompletionSummaryReader({
+  readRpc=trajectorySummaries,
+  readLocal=localCompletionSummaries,
+  now=Date.now,
+  retryMs=60000
+}={}){
+  let rpcRetryAt=0;
+  return async()=>{
+    const time=now();
+    if(typeof readRpc==='function'&&time>=rpcRetryAt){
+      try{
+        return await readRpc();
+      }catch{
+        rpcRetryAt=time+retryMs;
+      }
+    }
+    return await readLocal();
+  };
+}
+
+export function geminiCompletionScan({readSummaries=createCompletionSummaryReader(),readEnd=readTaskEnd,
   emit=event=>process.stdout.write(JSON.stringify(event)+'\n'),now=Date.now,since=now(),settleMs=3000}={}){
   const pending=new Map(),emitted=new Set();
   return async()=>{
@@ -33,10 +59,15 @@ export function geminiCompletionScan({readSummaries=trajectorySummaries,readEnd=
   };
 }
 if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
-  const gate=new ChangeGate([path.join(os.homedir(),'.gemini/antigravity/conversations')],{settleMs:4000});
+  const gate=new ChangeGate([
+    DEFAULT_DESKTOP_CONVERSATIONS_ROOT,
+    DEFAULT_SUMMARY_DB,
+    DEFAULT_SUMMARY_DB+'-wal'
+  ],{settleMs:4000});
+  const fetchSummaries=createCompletionSummaryReader();
   let rows=null;const ends=new Map();
   const readSummaries=async()=>{
-    if(gate.consume()||rows===null){try{rows=await trajectorySummaries();ends.clear();}catch(error){rows=[];ends.clear();throw error;}}
+    if(gate.consume()||rows===null){try{rows=await fetchSummaries();ends.clear();}catch(error){rows=[];ends.clear();throw error;}}
     return rows;
   };
   const readEnd=async row=>{if(!ends.has(row.id))ends.set(row.id,await readTaskEnd(row));return ends.get(row.id);};

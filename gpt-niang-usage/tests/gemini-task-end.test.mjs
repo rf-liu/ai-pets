@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
-import {executorMetadata,verifiedTaskEnd,readTaskEnd,activeDescendantRoots} from '../runtime/gemini-task-end.mjs';
+import {executorMetadata,verifiedTaskEnd,readTaskEnd,activeDescendantRoots,localCompletionSummaries,parseRawSummary} from '../runtime/gemini-task-end.mjs';
 import {normalizeTrajectorySummaries} from '../runtime/gemini-usage.mjs';
-import {geminiCompletionScan} from '../runtime/gemini-completion-monitor.mjs';
+import {geminiCompletionScan,createCompletionSummaryReader} from '../runtime/gemini-completion-monitor.mjs';
 
 const id='00000000-0000-0000-0000-000000000001',now=Date.parse('2026-11-12T12:00:00Z');
 const v=value=>{let n=BigInt(value),out=[];do{const b=Number(n&127n);n>>=7n;out.push(b|(n?128:0));}while(n);return Buffer.from(out);};
@@ -143,4 +143,114 @@ test('database checks use the newest executor only and reject an oversized newes
   assert.equal(await readTaskEnd(row(),{conversationsRoot:root}),null);
   execFileSync('/usr/bin/sqlite3',[file,'UPDATE steps SET status=3 WHERE idx=11;']);
   execFileSync('/usr/bin/sqlite3',[file,'INSERT INTO executor_metadata VALUES(1,zeroblob(131073));']);assert.equal(await readTaskEnd(row(),{conversationsRoot:root}),null);
+});
+
+const encodedRawSummary=({
+  title='Local Desktop Task',stepCount=13,lastModified=now,lastUserInputTime=now-60000,lastUserInputStepIndex=10,
+  rootId=id,parentId=null,depth=0,reason=4,notFullyIdle=false,killed=false,interrupted=false,
+  hasActiveChildren=false,hasRunningSubagents=false,sourceEnum=null
+}={})=>{
+  const metaParts=[];
+  if(parentId)metaParts.push(blob(5,Buffer.from(parentId)));
+  if(rootId)metaParts.push(blob(6,Buffer.from(rootId)));
+  if(depth>0)metaParts.push(integer(17,depth));
+  const parts=[
+    blob(1,Buffer.from(title)),
+    integer(2,stepCount),
+    blob(3,stamp(lastModified)),
+    blob(10,stamp(lastUserInputTime)),
+    integer(16,lastUserInputStepIndex),
+    blob(17,Buffer.concat(metaParts)),
+    integer(22,4),
+    integer(28,reason)
+  ];
+  if(sourceEnum!==null)parts.push(integer(20,sourceEnum));
+  if(notFullyIdle)parts.push(integer(21,1));
+  if(killed)parts.push(integer(23,1));
+  if(interrupted)parts.push(integer(24,1));
+  if(hasActiveChildren)parts.push(integer(26,1));
+  if(hasRunningSubagents)parts.push(integer(29,1));
+  return Buffer.concat(parts);
+};
+
+test('local SQLite fallback restores completion reminders when RPC is unavailable and preserves child/flag suppression',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'pet-local-completion-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const convRoot=path.join(root,'conversations');
+  fs.mkdirSync(convRoot,{recursive:true});
+  const summaryDb=path.join(root,'conversation_summaries.db');
+  const childId='00000000-0000-0000-0000-000000000002';
+  const cliId='00000000-0000-0000-0000-000000000003';
+
+  // Create verified desktop conversation DB (closed, no -wal/-shm).
+  const convFile=path.join(convRoot,id+'.db');
+  execFileSync('/usr/bin/sqlite3',[convFile,`CREATE TABLE executor_metadata(idx INTEGER,data BLOB);CREATE TABLE steps(idx INTEGER,step_type INTEGER,status INTEGER,metadata BLOB);INSERT INTO executor_metadata VALUES(0,X'${encodedExec().toString('hex')}');`]);
+  for(const step of steps())execFileSync('/usr/bin/sqlite3',[convFile,`INSERT INTO steps VALUES(${step.idx},${step.step_type},${step.status},X'${step.metadata}');`]);
+
+  // Create conversation_summaries.db with parent IDLE + child RUNNING + CLI IDLE.
+  const parentRaw=encodedRawSummary({title:'Local Desktop Task',lastModified:now,reason:4}).toString('hex');
+  const childRaw=encodedRawSummary({title:'',stepCount:5,lastModified:now,parentId:id,rootId:id,depth:1,reason:4}).toString('hex');
+  const cliRaw=encodedRawSummary({title:'CLI Job',lastModified:now,sourceEnum:17,reason:4}).toString('hex');
+  execFileSync('/usr/bin/sqlite3',[summaryDb,`
+    CREATE TABLE conversation_summaries(
+      conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, last_modified_time TEXT,
+      status TEXT, source TEXT, parent_conversation_id TEXT, nesting_depth INTEGER,
+      not_fully_idle INTEGER, killed INTEGER, last_user_input_time TEXT,
+      last_user_input_step_index INTEGER, raw_summary BLOB
+    );
+    CREATE TABLE conversation_parents(conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+    INSERT INTO conversation_summaries VALUES('${id}','Local Desktop Task',13,'2026-11-12 12:00:00+00:00','CASCADE_RUN_STATUS_IDLE','','',0,0,0,'2026-11-12 11:59:00+00:00',10,X'${parentRaw}');
+    INSERT INTO conversation_summaries VALUES('${childId}','',5,'2026-11-12 12:00:00+00:00','CASCADE_RUN_STATUS_RUNNING','','${id}',1,1,0,'0001-01-01 00:00:00+00:00',-1,X'${childRaw}');
+    INSERT INTO conversation_summaries VALUES('${cliId}','CLI Job',13,'2026-11-12 12:00:00+00:00','CASCADE_RUN_STATUS_IDLE','CORTEX_TRAJECTORY_SOURCE_CLI','',0,0,0,'2026-11-12 11:59:00+00:00',-1,X'${cliRaw}');
+  `]);
+
+  // Verify raw_summary parser flags (interrupted, hasActiveChildren, hasRunningSubagents, non-normal reason).
+  const flagged=parseRawSummary(encodedRawSummary({reason:2,notFullyIdle:true,killed:true,interrupted:true,hasActiveChildren:true,hasRunningSubagents:true}));
+  assert.equal(flagged.reason,'');
+  assert.equal(flagged.notFullyIdle,true);
+  assert.equal(flagged.killed,true);
+  assert.equal(flagged.interrupted,true);
+  assert.equal(flagged.hasActiveChildren,true);
+  assert.equal(flagged.hasRunningSubagents,true);
+
+  let clock=now,rpcCalls=0;
+  const found=[];
+  const readSummaries=createCompletionSummaryReader({
+    readRpc:async()=>{rpcCalls++;throw new Error('Antigravity local quota service not ready');},
+    readLocal:()=>localCompletionSummaries({summaryDb}),
+    now:()=>clock,
+    retryMs:60000
+  });
+  const scan=geminiCompletionScan({
+    now:()=>clock,
+    since:now-10000,
+    settleMs:3000,
+    readSummaries,
+    readEnd:r=>readTaskEnd(r,{conversationsRoot:convRoot}),
+    emit:e=>found.push(e)
+  });
+
+  // Running subagent in conversation_summaries.db blocks parent completion; CLI row is skipped.
+  const rows1=await readSummaries();
+  assert.equal(rows1.some(r=>r.id===cliId),false);
+  assert.equal(rpcCalls,1);
+  await scan();clock+=4000;await scan();
+  assert.equal(found.length,0);
+  // RPC failure backed off for 60s without re-probing.
+  assert.equal(rpcCalls,1);
+
+  // Once child subagent finishes, parent settles cleanly and emits once with title.
+  execFileSync('/usr/bin/sqlite3',[summaryDb,`UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='${childId}';`]);
+  await scan();clock+=2000;await scan();assert.equal(found.length,0);
+  clock+=2000;await scan();
+  assert.equal(found.length,1);
+  assert.equal(found[0].conversationTitle,'Local Desktop Task');
+  assert.equal(found[0].turnId,'input-10');
+  assert.equal(found[0].endedAt,now-1000);
+
+  // Strictly read-only: zero -wal/-shm sidecars created on closed DBs.
+  assert.equal(fs.existsSync(convFile+'-wal'),false);
+  assert.equal(fs.existsSync(convFile+'-shm'),false);
+  assert.equal(fs.existsSync(summaryDb+'-wal'),false);
+  assert.equal(fs.existsSync(summaryDb+'-shm'),false);
 });
