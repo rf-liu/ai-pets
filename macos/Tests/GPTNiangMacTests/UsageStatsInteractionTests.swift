@@ -39,19 +39,40 @@ final class UsageStatsInteractionTests: XCTestCase {
         XCTAssertEqual(gpt.bubbleScene, .quota)
         gpt.characterClick()
         XCTAssertEqual(gpt.bubbleScene, .quote)
+
+        // Claude never shows quota; Click 1 opens Usage, Click 2+ advances to Quote, hide resets to Usage.
+        let claudeData = data.appendingPathComponent("claude")
+        let claude = WidgetModel(dataDirectory: claudeData, resources: data, profile: .claude)
+        XCTAssertFalse(claude.profile.quotaEnabled)
+        XCTAssertTrue(claude.profile.usageStatsEnabled)
+        XCTAssertTrue(claude.profile.workerEnabled)
+        XCTAssertFalse(claude.bubble)
+        claude.characterClick()
+        XCTAssertTrue(claude.bubble); XCTAssertEqual(claude.bubbleScene, .usage); XCTAssertNil(claude.message)
+        claude.characterClick()
+        XCTAssertTrue(claude.bubble); XCTAssertEqual(claude.bubbleScene, .quote); XCTAssertNotNil(claude.message)
+        claude.characterClick()
+        XCTAssertTrue(claude.bubble); XCTAssertEqual(claude.bubbleScene, .quote); XCTAssertNotNil(claude.message)
+        claude.hideBubble()
+        claude.characterClick()
+        XCTAssertTrue(claude.bubble); XCTAssertEqual(claude.bubbleScene, .usage); XCTAssertNil(claude.message)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: claudeData.appendingPathComponent("refresh.flag").path))
     }
 
-    @MainActor func testGeminiLoadsCachedUsageStatsAndReceivesPipeUpdates() async throws {
+    @MainActor func testGeminiAndClaudeLoadCachedUsageStatsFromDisk() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
         let cached = """
-        {"version":1,"updatedAt":1795252500000,"todayDate":"2026-11-21","disclaimer":"test","pricingUpdatedAt":1795248000000,"pricingSource":"litellm","pricingStale":false,"today":{"totalTokens":5000,"inputTokens":4000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":1000,"responseOutputTokens":1000,"thinkingOutputTokens":0,"calls":2,"estimatedCostUsd":0.02,"hasUnknownPrice":false,"topModels":[],"models":[]},"last7Days":{"totalTokens":5000,"inputTokens":4000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":1000,"responseOutputTokens":1000,"thinkingOutputTokens":0,"calls":2,"estimatedCostUsd":0.02,"hasUnknownPrice":false,"topModels":[],"models":[]}}
+        {"version":2,"updatedAt":1795252500000,"todayDate":"2026-12-04","disclaimer":"test","pricingUpdatedAt":1795248000000,"pricingSource":"litellm","pricingStale":false,"today":{"totalTokens":5000,"inputTokens":4000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":1000,"responseOutputTokens":1000,"thinkingOutputTokens":0,"calls":2,"estimatedCostUsd":0.02,"hasUnknownPrice":false,"topModels":[],"models":[]},"last3Days":{"totalTokens":5000,"inputTokens":4000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":1000,"responseOutputTokens":1000,"thinkingOutputTokens":0,"calls":2,"estimatedCostUsd":0.02,"hasUnknownPrice":false,"topModels":[],"models":[]},"last7Days":{"totalTokens":5000,"inputTokens":4000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":1000,"responseOutputTokens":1000,"thinkingOutputTokens":0,"calls":2,"estimatedCostUsd":0.02,"hasUnknownPrice":false,"topModels":[],"models":[]},"last30Days":{"totalTokens":5000,"inputTokens":4000,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":1000,"responseOutputTokens":1000,"thinkingOutputTokens":0,"calls":2,"estimatedCostUsd":0.02,"hasUnknownPrice":false,"topModels":[],"models":[]}}
         """
         try Data(cached.utf8).write(to: root.appendingPathComponent("usage-stats.json"))
-        let model = WidgetModel(dataDirectory: root, resources: root, profile: .gemini)
-        XCTAssertEqual(model.usageStats?.today.totalTokens, 5000)
-        XCTAssertEqual(model.usageStats?.today.costText, "$0.02")
+        for profile in [CompanionProfile.gemini, .claude] {
+            let model = WidgetModel(dataDirectory: root, resources: root, profile: profile)
+            XCTAssertEqual(model.usageStats?.today.totalTokens, 5000)
+            XCTAssertEqual(model.usageStats?.today.costText, "$0.02")
+            XCTAssertEqual(model.usageStats?.period(days: 30)?.totalTokens, 5000)
+        }
     }
 }

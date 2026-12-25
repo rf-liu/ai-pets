@@ -215,11 +215,12 @@ final class WidgetModel: ObservableObject {
     func text(_ key: String, _ args: String...) -> String { language.text(key, arguments: args) }
 
     func start() {
-        guard profile.quotaEnabled else { return }
+        guard profile.workerEnabled else { return }
         startWorker()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+            MainActor.assumeIsolated { self?.tick() }
         }
+        timer?.tolerance = 0.2
     }
     func stop() {
         timer?.invalidate(); timer = nil; audio.stop()
@@ -229,7 +230,7 @@ final class WidgetModel: ObservableObject {
         try? stderr?.close(); stderr = nil
     }
     func tick(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard profile.quotaEnabled else { return }
+        guard profile.workerEnabled else { return }
         if workerInput != nil {
             for bytes in workerInbox.drain() {
                 guard let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { continue }
@@ -471,10 +472,11 @@ final class WidgetModel: ObservableObject {
         return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
     func refresh(renewBubble: Bool = false, includeUsage: Bool = false) {
-        guard profile.quotaEnabled else { return }
-        refreshing = true; refreshUntil = Date().addingTimeInterval(22)
-        if renewBubble && bubble && bubbleScene == .quota && message == nil { restartTTL(delay: 0) }
-        requestRefreshFlag()
+        if profile.quotaEnabled {
+            refreshing = true; refreshUntil = Date().addingTimeInterval(22)
+            if renewBubble && bubble && bubbleScene == .quota && message == nil { restartTTL(delay: 0) }
+            requestRefreshFlag()
+        }
         if includeUsage && profile.usageStatsEnabled { refreshUsageStats() }
     }
     func refreshUsageStats() {
@@ -820,7 +822,7 @@ final class WidgetModel: ObservableObject {
         let hasUsableQuota = snapshot.ok && !snapshot.displayWindows.isEmpty
         let nextScene: BubbleScene
         if !profile.quotaEnabled {
-            nextScene = .quote
+            nextScene = (profile.usageStatsEnabled && !bubble) ? .usage : .quote
         } else if !bubble {
             nextScene = (profile.usageStatsEnabled && !hasUsableQuota) ? .usage : .quota
         } else if profile.usageStatsEnabled && bubbleScene == .quota {

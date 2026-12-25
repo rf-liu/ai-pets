@@ -34,8 +34,9 @@ enum PetMoodMatcher {
     }
 
     static func expressionForUsage(_ stats: AntigravityUsageStats?, profile: CompanionProfile, skin: String) -> String? {
-        guard profile == .gemini, profile.isGeminiHD(skin: skin) else { return nil }
-        return "gemini-hd-wink.png"
+        if profile == .gemini, profile.isGeminiHD(skin: skin) { return "gemini-hd-wink.png" }
+        if profile == .claude, profile.isClaudia(skin: skin) { return "claudia/reading.png" }
+        return nil
     }
 
     static func expressionForQuote(_ quote: String, profile: CompanionProfile, skin: String) -> String? {

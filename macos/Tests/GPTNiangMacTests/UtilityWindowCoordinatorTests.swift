@@ -109,6 +109,43 @@ final class UtilityWindowCoordinatorTests: XCTestCase {
         tool.performClose(nil); record.drain()
         XCTAssertEqual(count, 2)
     }
+    @MainActor func testBackgroundReopenFromSystemDaemonDoesNotOpenSettings() {
+        func appleEvent(_ eventID: OSType, activationExpected: Bool? = nil) -> NSAppleEventDescriptor {
+            let desc = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
+                                              eventID: AEEventID(eventID),
+                                              targetDescriptor: nil,
+                                              returnID: AEReturnID(kAutoGenerateReturnID),
+                                              transactionID: AETransactionID(kAnyTransactionID))
+            if let activationExpected {
+                desc.setParam(NSAppleEventDescriptor(boolean: activationExpected),
+                              forKeyword: UtilityWindowCoordinator.activationExpectedKeyword)
+            }
+            return desc
+        }
+        // Exact Siri / linkd (`background=YES`) and `open -g` event while another app is frontmost:
+        // `rapp` without `aapd` and `isActive == false` must be ignored completely.
+        let bgReopen = appleEvent(OSType(kAEReopenApplication))
+        XCTAssertEqual(UtilityWindowCoordinator.reopenDecision(isActive: false, event: bgReopen), .ignore)
+        // Explicit `aapd = false` must also be ignored even if active.
+        let explicitBgReopen = appleEvent(OSType(kAEReopenApplication), activationExpected: false)
+        XCTAssertEqual(UtilityWindowCoordinator.reopenDecision(isActive: true, event: explicitBgReopen), .ignore)
+        // Background `rapp` while already active may focus an existing tool window, never spawn Settings.
+        XCTAssertEqual(UtilityWindowCoordinator.reopenDecision(isActive: true, event: bgReopen), .focusExistingOnly)
+        // User foreground open (Finder / Spotlight / Applications / `open`) sets `aapd = true`.
+        let fgReopen = appleEvent(OSType(kAEReopenApplication), activationExpected: true)
+        XCTAssertEqual(UtilityWindowCoordinator.reopenDecision(isActive: true, event: fgReopen), .presentSettings)
+        XCTAssertEqual(UtilityWindowCoordinator.reopenDecision(isActive: false, event: fgReopen), .presentSettings)
+        // Nil event (synthetic/direct call) respects active state.
+        XCTAssertEqual(UtilityWindowCoordinator.reopenDecision(isActive: false, event: nil), .ignore)
+        XCTAssertEqual(UtilityWindowCoordinator.reopenDecision(isActive: true, event: nil), .presentSettings)
+
+        // Cold launch with no hosts running: background `oapp` (`open -g` / `linkd`) or login item must not open Settings.
+        let coldOpen = appleEvent(OSType(kAEOpenApplication))
+        XCTAssertFalse(UtilityWindowCoordinator.shouldPresentSettingsOnEmptyLaunch(isActive: false, launchedAsLoginItem: false, event: coldOpen))
+        XCTAssertTrue(UtilityWindowCoordinator.shouldPresentSettingsOnEmptyLaunch(isActive: true, launchedAsLoginItem: false, event: coldOpen))
+        XCTAssertFalse(UtilityWindowCoordinator.shouldPresentSettingsOnEmptyLaunch(isActive: true, launchedAsLoginItem: true, event: coldOpen))
+        XCTAssertTrue(UtilityWindowCoordinator.shouldPresentSettingsOnEmptyLaunch(isActive: false, launchedAsLoginItem: false, event: nil))
+    }
 }
 
 #if WINDOW_LIFECYCLE_STANDALONE
@@ -124,6 +161,7 @@ final class UtilityWindowCoordinatorTests: XCTestCase {
         tests.testPetPanelDoesNotKeepTheDockOrGetHiddenWhenToolCloses()
         tests.testReopenFocusesExistingToolWithoutAnotherActivationOrMainPage()
         tests.testHideAndRepeatedCloseDismissOnlyOncePerPresentation()
+        tests.testBackgroundReopenFromSystemDaemonDoesNotOpenSettings()
         let coordinator = UtilityWindowCoordinator(activate: {})
         let pet = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 80, height: 80), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         pet.isReleasedWhenClosed = false; pet.orderFront(nil)

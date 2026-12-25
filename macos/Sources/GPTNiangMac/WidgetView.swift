@@ -7,6 +7,36 @@ private struct BubbleContentKey: Equatable {
     let message: String?
 }
 
+/// Pauses SwiftUI TimelineView completely when idle so pets consume zero redraw
+/// wakeups while sitting quietly, while keeping view identity intact across states.
+private struct AdaptiveWidgetSchedule: TimelineSchedule {
+    let interval: TimeInterval?
+
+    func entries(from startDate: Date, mode: Mode) -> Entries {
+        Entries(startDate: startDate, interval: interval)
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        private var nextDate: Date?
+        private let interval: TimeInterval?
+
+        init(startDate: Date, interval: TimeInterval?) {
+            self.nextDate = startDate
+            self.interval = interval
+        }
+
+        mutating func next() -> Date? {
+            guard let current = nextDate else { return nil }
+            if let interval, interval > 0 {
+                nextDate = current.addingTimeInterval(interval)
+            } else {
+                nextDate = nil
+            }
+            return current
+        }
+    }
+}
+
 // Coordinates, colors and timing are taken from widget.xaml/widget.ps1 (v1.2.5).
 struct WidgetView: View {
     @ObservedObject var model: WidgetModel
@@ -30,10 +60,15 @@ struct WidgetView: View {
     private let ease = Animation.timingCurve(0.25, 0.1, 0.25, 1, duration: 0.2)
     private let rebound = Animation.timingCurve(0.34, 1.56, 0.64, 1, duration: 0.22)
     private var contentKey: BubbleContentKey { BubbleContentKey(scene: model.bubbleScene, message: model.message) }
+    private var timelineInterval: TimeInterval? {
+        if model.colorScope != .none && !model.colorPaused && !reduceMotion { return 1.0 / 30.0 }
+        if model.bubble && model.bubbleScene == .quota && model.message == nil { return 1.0 }
+        return nil
+    }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: model.colorScope == .none || model.colorPaused || reduceMotion ? 1 : 1 / 30)) { context in
-            let phase = model.colorPaused || reduceMotion ? frozenPhase : context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.6) / 2.6
+        TimelineView(AdaptiveWidgetSchedule(interval: timelineInterval)) { context in
+            let phase = model.colorScope == .none || model.colorPaused || reduceMotion ? frozenPhase : context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.6) / 2.6
             stage(date: context.date, phase: phase)
         }
         .frame(width: 378 * model.displayScale, height: 378 * model.displayScale, alignment: .topLeading)
@@ -65,13 +100,17 @@ struct WidgetView: View {
         .contextMenu {
             if model.profile.quotaEnabled {
                 Button(model.text("查看額度")) { model.toggleQuota() }
-                if model.profile.usageStatsEnabled {
-                    Button("今日用量") { model.toggleUsage() }
-                    if let onUsage { Button("用量统计…", action: onUsage) }
-                }
+            }
+            if model.profile.usageStatsEnabled {
+                Button("今日用量") { model.toggleUsage() }
+                if let onUsage { Button("用量统计…", action: onUsage) }
+            }
+            if model.profile.quotaEnabled {
                 Button(model.profile.usageStatsEnabled ? "刷新" : model.text("刷新額度")) {
                     model.refresh(includeUsage: model.profile.usageStatsEnabled)
                 }
+            } else if model.profile.usageStatsEnabled {
+                Button("刷新用量") { model.refreshUsageStats() }
             }
             Button(model.text("來一句語錄")) { model.showQuote() }
             Divider()
@@ -298,7 +337,9 @@ struct WidgetView: View {
                 Text("今日用量")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(style("ink", phase: phase))
-                Text(model.usageStatsBusy ? "正在统计 Antigravity 用量…" : (model.usageStatsError ?? "尚未扫描，可右键点「刷新」"))
+                Text(model.usageStatsBusy
+                     ? (model.profile == .claude ? "正在统计 Claude 本地用量…" : "正在统计 Antigravity 用量…")
+                     : (model.usageStatsError ?? "尚未扫描，可右键点「刷新」"))
                     .font(.system(size: 11))
                     .foregroundStyle(muted)
                     .multilineTextAlignment(.center)

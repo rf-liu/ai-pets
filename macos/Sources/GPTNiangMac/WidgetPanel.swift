@@ -14,33 +14,76 @@ final class WidgetPanel: NSPanel {
     private var hitImage: NSImage?
     private var requestedViewport: CGRect?
     private var requestedContent: CGRect?
+    private var lastPointerState: PointerCaptureKey?
     private(set) var windowGeometryWrites = 0
     private(set) var contentGeometryWrites = 0
     var placementFrame: CGRect { savedPlacement ?? frame }
 
+    private struct PointerCaptureKey: Equatable {
+        let point: CGPoint
+        let visible: Bool
+        let onActiveSpace: Bool
+        let frame: CGRect
+        let placementFrame: CGRect
+        let scale: Double
+        let mirrored: Bool
+        let completion: Bool
+        let hovered: Bool
+        let hideMenu: Bool
+    }
+
     func configurePointerCapture(model: WidgetModel) {
         hitModel = model; hitImage = model.characterImage; hitMap = WidgetHitMap(image: model.characterImage, inset: model.profile.artworkInset)
+        lastPointerState = nil
         updatePointerCapture()
     }
     func updatePointerCapture(at screenPoint: CGPoint = NSEvent.mouseLocation) {
         guard let model = hitModel, let hitMap else { return }
         if hitImage !== model.characterImage {
             hitImage = model.characterImage; self.hitMap = WidgetHitMap(image: hitImage, inset: model.profile.artworkInset)
+            lastPointerState = nil
             updatePointerCapture(at: screenPoint); return
         }
         // Keep AppKit's mouse capture until a press/drag has received mouse-up.
-        if model.interactionActive { ignoresMouseEvents = false; return }
+        if model.interactionActive {
+            lastPointerState = nil
+            if ignoresMouseEvents { ignoresMouseEvents = false }
+            return
+        }
+        if !isVisible {
+            lastPointerState = nil
+            if model.characterHovered { model.characterHovered = false }
+            if !ignoresMouseEvents { ignoresMouseEvents = true }
+            return
+        }
         let scale = model.displayScale
-        guard scale > 0 else { ignoresMouseEvents = true; return }
+        guard scale > 0 else {
+            lastPointerState = nil
+            if !ignoresMouseEvents { ignoresMouseEvents = true }
+            return
+        }
+        let currentState = PointerCaptureKey(
+            point: screenPoint, visible: isVisible, onActiveSpace: isOnActiveSpace,
+            frame: frame, placementFrame: placementFrame, scale: scale,
+            mirrored: model.facingLeft, completion: model.isCompletionMessage,
+            hovered: model.characterHovered, hideMenu: model.hideMenu
+        )
+        if lastPointerState == currentState { return }
         let point = CGPoint(x: (screenPoint.x - placementFrame.minX) / scale,
                             y: (placementFrame.maxY - screenPoint.y) / scale)
-        if !isVisible || !hitMap.inCharacterBounds(point, mirrored: model.facingLeft) {
+        if !hitMap.inCharacterBounds(point, mirrored: model.facingLeft) {
             if model.characterHovered { model.characterHovered = false }
         }
         let target = hitMap.target(at: point, mirrored: model.facingLeft,
             completion: model.isCompletionMessage, settings: model.characterHovered && !model.hideMenu)
-        let passThrough = !isVisible || !isOnActiveSpace || !frame.contains(screenPoint) || target == nil
+        let passThrough = !isOnActiveSpace || !frame.contains(screenPoint) || target == nil
         if ignoresMouseEvents != passThrough { ignoresMouseEvents = passThrough }
+        lastPointerState = PointerCaptureKey(
+            point: screenPoint, visible: isVisible, onActiveSpace: isOnActiveSpace,
+            frame: frame, placementFrame: placementFrame, scale: scale,
+            mirrored: model.facingLeft, completion: model.isCompletionMessage,
+            hovered: model.characterHovered, hideMenu: model.hideMenu
+        )
     }
 
     func install(_ content: NSView) {

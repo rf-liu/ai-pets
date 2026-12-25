@@ -5,6 +5,9 @@ import Darwin
 @MainActor final class UnifiedAppDelegate: NSObject, NSApplicationDelegate {
     private var companions: [CompanionProfile: CompanionController] = [:]
     private var timer: Timer?
+    private var followTimer: Timer?
+    private var followTimerFast = false
+    private var pointerMonitors: [Any] = []
     private var observers: [NSObjectProtocol] = []
     private var lockDescriptor: Int32 = -1
     private var selected: CompanionProfile = .gpt
@@ -39,6 +42,11 @@ import Darwin
             else { showSettings(.gpt) }
             return
         }
+        if !args.contains("--probe-runtime") {
+            UnifiedStartup.migrateLegacyHelperIfNeeded()
+        }
+        let launchedAsLoginItem = NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == DescType(keyAELaunchedAsLogInItem)
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -46,13 +54,25 @@ import Darwin
             })
         }
         observers.append(NotificationCenter.default.addObserver(forName: .init("AICompanionStartupChanged"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.companions.values.forEach { $0.syncLoginState() } }
+            Task { @MainActor in
+                _ = UnifiedStartup.refreshStatus()
+                self?.companions.values.forEach { $0.syncLoginState() }
+                self?.writeStatus()
+            }
         })
         syncHosts()
+        installPointerMonitors()
+        scheduleFollowTimer(fast: true)
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.syncHosts() }
+            MainActor.assumeIsolated { self?.syncHosts() }
         }
-        if companions.isEmpty && !args.contains("--background") && !args.contains("--probe-runtime") { showSettings(.gpt) }
+        timer?.tolerance = 0.5
+        let shouldPresentOnEmptyLaunch = UtilityWindowCoordinator.shouldPresentSettingsOnEmptyLaunch(
+            isActive: NSApp.isActive,
+            launchedAsLoginItem: launchedAsLoginItem,
+            event: NSAppleEventManager.shared().currentAppleEvent
+        )
+        if companions.isEmpty && shouldPresentOnEmptyLaunch && !args.contains("--background") && !args.contains("--probe-runtime") { showSettings(.gpt) }
     }
     private func migrateGPTPreferences() {
         let target = root.appendingPathComponent("gpt", isDirectory: true)
@@ -89,11 +109,71 @@ import Darwin
             onSpeedSelection: { [weak self] profile in self?.showSpeed(profile) },
             onUsageSelection: { [weak self] profile in self?.showUsage(profile) },
             isSpeedVisible: { [weak self] in self?.speedWindow?.isVisible == true && self?.speedProfile == profile },
-            utilityWindows: utilityWindows)
+            utilityWindows: utilityWindows,
+            usesExternalFollowDriver: true,
+            onRequestFastFollow: { [weak self] in self?.requestFastFollow() })
         companions[profile] = controller
         controller.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         controller.syncLoginState()
         return controller
+    }
+    private func installPointerMonitors() {
+        let mouseMovedHandler: (NSEvent) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let point = NSEvent.mouseLocation
+                for controller in self.companions.values { controller.refreshPointerCapture(at: point) }
+            }
+        }
+        let mouseActionHandler: (NSEvent) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.requestFastFollow() }
+        }
+        if let globalMove = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved], handler: mouseMovedHandler) {
+            pointerMonitors.append(globalMove)
+        }
+        if let globalDrag = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged], handler: mouseActionHandler) {
+            pointerMonitors.append(globalDrag)
+        }
+        if let localMove = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged], handler: { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if event.type == .mouseMoved {
+                    let point = NSEvent.mouseLocation
+                    for controller in self.companions.values { controller.refreshPointerCapture(at: point) }
+                } else {
+                    self.requestFastFollow()
+                }
+            }
+            return event
+        }) {
+            pointerMonitors.append(localMove)
+        }
+    }
+    private func requestFastFollow() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for controller in companions.values { controller.boostFollowCadence(now: now) }
+        if !followTimerFast { scheduleFollowTimer(fast: true) }
+    }
+    private func scheduleFollowTimer(fast: Bool) {
+        if followTimer != nil, followTimerFast == fast { return }
+        followTimer?.invalidate()
+        followTimerFast = fast
+        let interval = fast ? (1.0 / 60.0) : 0.25
+        let next = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followTick() }
+        }
+        next.tolerance = fast ? 0.002 : 0.05
+        RunLoop.main.add(next, forMode: .common)
+        followTimer = next
+    }
+    private func followTick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var needsFast = false
+        for controller in companions.values {
+            controller.updateWindow()
+            if controller.wantsFastFollow(now: now) { needsFast = true }
+        }
+        if needsFast != followTimerFast { scheduleFollowTimer(fast: needsFast) }
     }
     private func syncHosts() {
         for profile in CompanionProfile.allCases {
@@ -119,6 +199,8 @@ import Darwin
     }
     private func showSettings(_ profile: CompanionProfile) {
         selected = profile
+        _ = UnifiedStartup.refreshStatus()
+        companions.values.forEach { $0.syncLoginState() }
         if let window = speedWindow { utilityWindows.hide(window) }
         if let window = usageWindow { utilityWindows.hide(window) }
         let frame = companions.values.compactMap(\.visibleSettingsFrame).first
@@ -132,11 +214,11 @@ import Darwin
         let target: CompanionProfile = profile.usageStatsEnabled ? profile : .gemini
         let controller = ensure(target)
         if usageWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 680), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 700), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false; window.center(); usageWindow = window
         }
-        usageWindow?.title = "Antigravity 用量统计 · " + target.title
-        usageWindow?.contentView = NSHostingView(rootView: UsageStatsView(model: controller.speedModel))
+        usageWindow?.title = "AI 用量统计 · " + target.title
+        usageWindow?.contentView = NSHostingView(rootView: UsageStatsView(model: controller.speedModel, onSelection: { [weak self] in self?.showUsage($0) }))
         if let window = usageWindow {
             utilityWindows.present(window)
         }
@@ -161,13 +243,27 @@ import Darwin
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard root != nil else { return false }
         syncHosts()
-        if utilityWindows.focusExistingWindow() || utilityWindows.isDismissing { return false }
-        showSettings(selected)
-        return false
+        let decision = UtilityWindowCoordinator.reopenDecision(
+            isActive: sender.isActive,
+            event: NSAppleEventManager.shared().currentAppleEvent
+        )
+        switch decision {
+        case .ignore:
+            return false
+        case .focusExistingOnly:
+            _ = utilityWindows.focusExistingWindow()
+            return false
+        case .presentSettings:
+            if utilityWindows.focusExistingWindow() || utilityWindows.isDismissing { return false }
+            showSettings(selected)
+            return false
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
-        timer?.invalidate()
+        timer?.invalidate(); followTimer?.invalidate()
+        for monitor in pointerMonitors { NSEvent.removeMonitor(monitor) }
+        pointerMonitors.removeAll()
         companions.values.forEach { $0.applicationWillTerminate(notification) }
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer); NotificationCenter.default.removeObserver(observer) }
         if lockDescriptor >= 0 { Darwin.close(lockDescriptor) }

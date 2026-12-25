@@ -116,7 +116,12 @@ final class ClickExpressionTests: XCTestCase {
         claude.characterClick(now: now + 3, choosingExpression: { _ in XCTFail("another character inherited GPT clicks"); return "claude-thoughtful.png" })
         gpt.characterClick(now: now + 4.01, choosingExpression: { _ in XCTFail("gap over one second did not reset"); return "gpt-pout.png" })
         assertArtwork(gpt, resources.appendingPathComponent("completion-smiles/gpt-smile.png"))
-        XCTAssertNotNil(claude.message, "Claude ordinary clicks must go directly to a quote")
+        XCTAssertEqual(claude.bubbleScene, .usage, "Claude first click opens today usage bubble")
+        XCTAssertNil(claude.message)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: claude.dataDirectory.appendingPathComponent("refresh.flag").path))
+        claude.characterClick(now: now + 3.1, choosingExpression: { _ in XCTFail("second click should not randomize"); return "claudia/reading.png" })
+        XCTAssertEqual(claude.bubbleScene, .quote, "Claude second click advances to a quote")
+        XCTAssertNotNil(claude.message)
         XCTAssertFalse(FileManager.default.fileExists(atPath: claude.dataDirectory.appendingPathComponent("refresh.flag").path))
     }
 

@@ -155,7 +155,7 @@ struct SettingsView: View {
                     HStack { Text(model.text("全身變色機率")); Slider(value: $model.fullChance, in: 0...100); Text(String(format: "%.1f%%", model.fullChance)).frame(width: 55) }
                     HStack { Text(model.text("僅文字變色機率")); Slider(value: $model.textChance, in: 0...100); Text(String(format: "%.1f%%", model.textChance)).frame(width: 55) }
                     TextField(model.text("特殊語錄（以換行分隔）"), text: $model.specialQuotes)
-                    Text(model.profile.quotaEnabled ? model.text("點擊先看額度；額度顯示時再點換語錄，繼續點換一句。") : "点一下显示语录，继续点击换一句。")
+                    Text(model.profile.quotaEnabled ? model.text("點擊先看額度；額度顯示時再點換語錄，繼續點換一句。") : "点一下看今日用量，再点换语录。")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(10)
             }

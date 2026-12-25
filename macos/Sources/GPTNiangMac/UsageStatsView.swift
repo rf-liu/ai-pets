@@ -40,18 +40,20 @@ enum UsageStatsRange: String, CaseIterable, Identifiable {
         case .last30Days: return "窗口：近 30 个自然日"
         }
     }
-    var emptyMessage: String {
+    func emptyMessage(profile: CompanionProfile) -> String {
+        let source = profile == .claude ? "Claude Code 或 Cowork 本地" : "Antigravity 或 agy "
         switch self {
-        case .today: return "今天还没有检测到 Antigravity 或 agy 调用记录。"
-        case .last3Days: return "近 3 天没有检测到 Antigravity 或 agy 调用记录。"
-        case .last7Days: return "近 7 天没有检测到 Antigravity 或 agy 调用记录。"
-        case .last30Days: return "近 30 天没有检测到 Antigravity 或 agy 调用记录。"
+        case .today: return "今天还没有检测到 \(source)调用记录。"
+        case .last3Days: return "近 3 天没有检测到 \(source)调用记录。"
+        case .last7Days: return "近 7 天没有检测到 \(source)调用记录。"
+        case .last30Days: return "近 30 天没有检测到 \(source)调用记录。"
         }
     }
 }
 
 struct UsageStatsView: View {
     @ObservedObject var model: WidgetModel
+    var onSelection: ((CompanionProfile) -> Void)? = nil
     @State private var selectedRange: UsageStatsRange = .today
 
     private var stats: AntigravityUsageStats? { model.usageStats }
@@ -61,9 +63,19 @@ struct UsageStatsView: View {
     private var period: AntigravityUsagePeriod {
         selectedPeriod ?? AntigravityUsagePeriod()
     }
+    private var isClaude: Bool { model.profile == .claude }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let onSelection {
+                Picker("桌宠", selection: Binding(get: { model.profile }, set: onSelection)) {
+                    ForEach(CompanionProfile.usageStatsProfiles) { item in
+                        Text(item == .gemini ? "Gemini · Antigravity" : "Claude · 本地 Code").tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
             header
             Picker("时间范围", selection: $selectedRange) {
                 ForEach(UsageStatsRange.allCases) { item in
@@ -85,15 +97,17 @@ struct UsageStatsView: View {
             footer
         }
         .padding(22)
-        .frame(width: 640, height: 680)
+        .frame(width: 640, height: 700)
     }
 
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Antigravity 用量统计")
+                Text(isClaude ? "Claude 本地用量统计" : "Antigravity 用量统计")
                     .font(.system(size: 24, weight: .semibold, design: .rounded))
-                Text("汇总桌面版 Antigravity 与 agy 命令行的本地模型调用")
+                Text(isClaude
+                     ? "汇总本机 Claude Code（桌面版与命令行）与 Cowork 的模型调用；不含普通 Chat"
+                     : "汇总桌面版 Antigravity 与 agy 命令行的本地模型调用")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -140,7 +154,9 @@ struct UsageStatsView: View {
             kpiCard(
                 title: "调用规模",
                 value: !ready ? "—" : "\(period.calls) 次",
-                subtitle: !ready ? "桌面版 + agy" : "\(period.models.count) 个模型 · 桌面 + agy",
+                subtitle: !ready
+                    ? (isClaude ? "Code + Cowork" : "桌面版 + agy")
+                    : "\(period.models.count) 个模型 · \(isClaude ? "Code + Cowork" : "桌面 + agy")",
                 valueColor: .primary
             )
         }
@@ -182,7 +198,9 @@ struct UsageStatsView: View {
 
     private var disclaimerBanner: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Antigravity 为订阅制，以上金额按 LiteLLM 公开的官方 API 单价折算，并非实际扣费。")
+            Text(isClaude
+                 ? "Claude 订阅按套餐计费，以上金额按 LiteLLM 公开的官方 API 单价折算（仅统计本机 Code / Cowork，不含普通 Chat），并非实际扣费。"
+                 : "Antigravity 为订阅制，以上金额按 LiteLLM 公开的官方 API 单价折算，并非实际扣费。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 6) {
@@ -229,7 +247,7 @@ struct UsageStatsView: View {
             } else if selectedPeriod == nil {
                 emptyState(model.usageStatsBusy ? "正在补全\(selectedRange.title)统计，请稍候…" : "当前缓存暂未包含\(selectedRange.title)数据，点击右上角「立即刷新」即可补全。")
             } else if period.models.isEmpty {
-                emptyState(selectedRange.emptyMessage)
+                emptyState(selectedRange.emptyMessage(profile: model.profile))
             } else {
                 let maxTokens = max(1, period.models.map(\.totalTokens).max() ?? 1)
                 List(period.models) { item in

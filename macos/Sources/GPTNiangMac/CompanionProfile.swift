@@ -133,7 +133,9 @@ enum CompanionProfile: String, CaseIterable, Identifiable {
         }
     }
     var quotaEnabled: Bool { self != .claude }
-    var usageStatsEnabled: Bool { self == .gemini }
+    var usageStatsEnabled: Bool { self == .gemini || self == .claude }
+    var workerEnabled: Bool { quotaEnabled || usageStatsEnabled }
+    static var usageStatsProfiles: [CompanionProfile] { allCases.filter(\.usageStatsEnabled) }
     var artworkInset: CGFloat { self == .deepseek ? 8 : 0 }
 
     func artworkURL(skin: String, resources: URL, data: URL, originalDS: Bool = false) -> URL {
@@ -185,11 +187,45 @@ enum CompanionProfile: String, CaseIterable, Identifiable {
 }
 
 @MainActor enum UnifiedStartup {
-    static let service = SMAppService.loginItem(identifier: "io.github.t7moris.AICompanionLauncher")
-    static var enabled: Bool { service.status == .enabled || service.status == .requiresApproval }
+    static let service = SMAppService.mainApp
+    private static let legacyHelper = SMAppService.loginItem(identifier: "io.github.t7moris.AICompanionLauncher")
+    private static var cachedEnabled: Bool?
+
+    static var enabled: Bool {
+        if let cachedEnabled { return cachedEnabled }
+        return refreshStatus()
+    }
+
+    @discardableResult
+    static func refreshStatus() -> Bool {
+        let value = service.status == .enabled || service.status == .requiresApproval
+        cachedEnabled = value
+        return value
+    }
+
+    /// Ad-hoc signed SMAppService.loginItem helpers break on every app rebuild
+    /// because launchd pins their cdhash in LWCR and retries every 10 seconds.
+    /// Migrate any legacy helper registration cleanly to SMAppService.mainApp.
+    static func migrateLegacyHelperIfNeeded() {
+        let legacyStatus = legacyHelper.status
+        if legacyStatus == .enabled || legacyStatus == .requiresApproval {
+            try? legacyHelper.unregister()
+            if service.status != .enabled && service.status != .requiresApproval {
+                try? service.register()
+            }
+        }
+        _ = refreshStatus()
+    }
+
     static func setEnabled(_ value: Bool) throws {
-        if value && !enabled { try service.register() }
-        else if !value && enabled { try service.unregister() }
+        let legacyStatus = legacyHelper.status
+        if legacyStatus == .enabled || legacyStatus == .requiresApproval {
+            try? legacyHelper.unregister()
+        }
+        let current = refreshStatus()
+        if value && !current { try service.register() }
+        else if !value && current { try service.unregister() }
+        _ = refreshStatus()
         NotificationCenter.default.post(name: .init("AICompanionStartupChanged"), object: nil)
     }
 }

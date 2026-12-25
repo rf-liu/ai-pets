@@ -157,13 +157,19 @@ export function lookupModelPrice(models,modelId,displayName=''){
   if(!models||typeof models!=='object')return null;
   const direct=exactOfficialMatch(models,modelId);
   if(direct)return direct;
-  const stripped=String(modelId??'').toLowerCase().replace(ROUTING_SUFFIX,'');
-  if(stripped&&stripped!==String(modelId??'').toLowerCase()){
+  const lower=String(modelId??'').toLowerCase();
+  const withoutDate=lower.replace(/-\d{8}$/,'');
+  if(withoutDate&&withoutDate!==lower){
+    const afterDate=exactOfficialMatch(models,withoutDate);
+    if(afterDate)return afterDate;
+  }
+  const stripped=lower.replace(ROUTING_SUFFIX,'');
+  if(stripped&&stripped!==lower){
     const afterStrip=exactOfficialMatch(models,stripped);
     if(afterStrip)return afterStrip;
   }
   const slug=slugFromDisplayName(displayName);
-  if(slug&&slug!==String(modelId??'').toLowerCase()){
+  if(slug&&slug!==lower){
     const byDisplay=exactOfficialMatch(models,slug);
     if(byDisplay)return byDisplay;
   }

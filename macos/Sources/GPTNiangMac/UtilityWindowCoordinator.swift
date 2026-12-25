@@ -1,8 +1,52 @@
 import AppKit
 
+enum ReopenDecision: Equatable {
+    case ignore
+    case focusExistingOnly
+    case presentSettings
+}
+
 // Only explicit settings/speed windows control Dock presence. Pet panels do not.
 @MainActor
 final class UtilityWindowCoordinator: NSObject {
+    /// FourCharCode `'aapd'` (`kAEApplicationActivationExpected` in `AE.framework/Headers/AppleEvents.h`).
+    /// Present and true when LaunchServices expects the target app to become frontmost.
+    static let activationExpectedKeyword: AEKeyword = 0x61617064
+
+    static func reopenDecision(isActive: Bool, eventClass: AEEventClass?, eventID: AEEventID?, activationExpected: Bool?) -> ReopenDecision {
+        if let activationExpected {
+            return activationExpected ? .presentSettings : .ignore
+        }
+        // Background opens from system daemons (e.g. linkd / Siri screen context
+        // or `open -g`) deliver `rapp` without activating the app or setting `aapd`.
+        if !isActive { return .ignore }
+        if eventClass == AEEventClass(kCoreEventClass), eventID == AEEventID(kAEReopenApplication) {
+            return .focusExistingOnly
+        }
+        return .presentSettings
+    }
+
+    static func reopenDecision(isActive: Bool, event: NSAppleEventDescriptor?) -> ReopenDecision {
+        let activationExpected = event?.paramDescriptor(forKeyword: activationExpectedKeyword)?.booleanValue
+        return reopenDecision(
+            isActive: isActive,
+            eventClass: event?.eventClass,
+            eventID: event?.eventID,
+            activationExpected: activationExpected
+        )
+    }
+
+    static func shouldPresentSettingsOnEmptyLaunch(isActive: Bool, launchedAsLoginItem: Bool, event: NSAppleEventDescriptor?) -> Bool {
+        guard !launchedAsLoginItem else { return false }
+        if event?.eventClass == AEEventClass(kCoreEventClass), event?.eventID == AEEventID(kAEOpenApplication) {
+            if let expected = event?.paramDescriptor(forKeyword: activationExpectedKeyword)?.booleanValue {
+                return expected
+            }
+            return isActive
+        }
+        return true
+    }
+
     private final class Entry {
         weak var window: NSWindow?
         var active = true

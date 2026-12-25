@@ -26,14 +26,20 @@ final class CompanionController: NSObject, NSMenuDelegate {
     private let onUsageSelection: (CompanionProfile) -> Void
     private let isSpeedVisible: () -> Bool
     private let utilityWindows: UtilityWindowCoordinator
+    private let usesExternalFollowDriver: Bool
+    private let onRequestFastFollow: () -> Void
     init(profile: CompanionProfile, dataDirectory: URL, onProfileSelection: @escaping (CompanionProfile) -> Void,
          onSpeedSelection: @escaping (CompanionProfile) -> Void,
          onUsageSelection: @escaping (CompanionProfile) -> Void = { _ in },
          isSpeedVisible: @escaping () -> Bool,
-         utilityWindows: UtilityWindowCoordinator) {
+         utilityWindows: UtilityWindowCoordinator,
+         usesExternalFollowDriver: Bool = false,
+         onRequestFastFollow: @escaping () -> Void = {}) {
         self.profile = profile; self.profileDataDirectory = dataDirectory; self.onProfileSelection = onProfileSelection
         self.onSpeedSelection = onSpeedSelection; self.onUsageSelection = onUsageSelection; self.isSpeedVisible = isSpeedVisible
         self.utilityWindows = utilityWindows
+        self.usesExternalFollowDriver = usesExternalFollowDriver
+        self.onRequestFastFollow = onRequestFastFollow
         super.init()
     }
     var visibleSettingsFrame: NSRect? { settingsWindow?.isVisible == true ? settingsWindow?.frame : nil }
@@ -70,6 +76,7 @@ final class CompanionController: NSObject, NSMenuDelegate {
     private var dragEvents = 0
     private var diagnosticsURL: URL?
     private var revealUntil: TimeInterval = 0
+    private var fastFollowUntil: TimeInterval = 0
     private let logger = Logger(subsystem: "io.github.t7moris.GPTNiangMac", category: "window")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -109,12 +116,14 @@ final class CompanionController: NSObject, NSMenuDelegate {
         model.start()
         observeWorkspace()
         updateWindow()
-        let followTimer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.updateWindow() }
+        if !usesExternalFollowDriver {
+            let followTimer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateWindow() }
+            }
+            // Keep following while AppKit is tracking a pointer or menu.
+            RunLoop.main.add(followTimer, forMode: .common)
+            timer = followTimer
         }
-        // Keep following while AppKit is tracking a pointer or menu.
-        RunLoop.main.add(followTimer, forMode: .common)
-        timer = followTimer
         if args.contains("--speed") { showSpeed() }
         if !args.contains("--probe-runtime") && !model.followCodex && model.desktopLeft == nil { revealDesktopWidget() }
         logger.info("macOS widget launched")
@@ -129,13 +138,35 @@ final class CompanionController: NSObject, NSMenuDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard model != nil, panel != nil else { return false }
+        let decision = UtilityWindowCoordinator.reopenDecision(
+            isActive: sender.isActive,
+            event: NSAppleEventManager.shared().currentAppleEvent
+        )
+        guard decision != .ignore else { return false }
         forceHostDiscovery = true; needsHostOrder = true
         updateWindow()
-        if model.followCodex {
-            // A hidden host must not leave an app-open request with no UI.
-            if !panel.isVisible { showSettings() }
-        } else { revealDesktopWidget() }
+        if decision == .presentSettings {
+            if model.followCodex {
+                // A hidden host must not leave an app-open request with no UI.
+                if !panel.isVisible { showSettings() }
+            } else { revealDesktopWidget() }
+        }
         logger.info("Reopen request presented the widget or its settings")
+        return false
+    }
+    func refreshPointerCapture(at point: CGPoint) {
+        panel?.updatePointerCapture(at: point)
+    }
+    func boostFollowCadence(now: TimeInterval = ProcessInfo.processInfo.systemUptime, duration: TimeInterval = 0.6) {
+        fastFollowUntil = max(fastFollowUntil, now + duration)
+    }
+    func wantsFastFollow(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard model != nil, panel != nil else { return false }
+        if runtimeProbe { return false }
+        if dragOrigin != nil || model.interactionActive || completion.temporaryTopmost || hostGeometry.transitioning { return true }
+        if now < fastFollowUntil { return true }
+        if wasCodexFrontmost && (NSEvent.pressedMouseButtons & 1) != 0 { return true }
+        if profile == .deepseek && model.selectedSkin == "ds-desktop-auto" && model.dsAutoBlink && panel.isVisible { return true }
         return false
     }
     private func revealDesktopWidget() {
@@ -180,10 +211,14 @@ final class CompanionController: NSObject, NSMenuDelegate {
         var actions: [(String, Selector)] = []
         if profile.quotaEnabled {
             actions += [(profile.petName + " · " + profile.hostName + " 额度", #selector(showQuota))]
-            if profile.usageStatsEnabled {
-                actions += [("今日用量", #selector(showUsageBubble)), ("用量统计…", #selector(showUsageDetail))]
-            }
+        }
+        if profile.usageStatsEnabled {
+            actions += [("今日用量", #selector(showUsageBubble)), ("用量统计…", #selector(showUsageDetail))]
+        }
+        if profile.quotaEnabled {
             actions += [(profile.usageStatsEnabled ? "刷新" : model.text("刷新額度"), #selector(refresh))]
+        } else if profile.usageStatsEnabled {
+            actions += [("刷新用量", #selector(refresh))]
         }
         actions += [(model.text("來一句語錄"), #selector(quote)), (model.text("聊天速度…"), #selector(showSpeed))]
         for (title, selector) in actions {
@@ -263,6 +298,8 @@ final class CompanionController: NSObject, NSMenuDelegate {
     private func recordFocusDisplay() {
         focusDisplay.recordInteraction(at: NSEvent.mouseLocation, screens: WorkspaceSnapshot.shared.screens.map(\.frame))
         forceHostDiscovery = true
+        boostFollowCadence()
+        onRequestFastFollow()
     }
     private func readStageManager() {
         // Read the system setting; never change Stage Manager or the user's Spaces.
@@ -285,12 +322,16 @@ final class CompanionController: NSObject, NSMenuDelegate {
         // The notification covers every display. A Space change on another
         // monitor must not hide an unchanged host on this one.
         forceHostDiscovery = true; needsHostOrder = true
+        boostFollowCadence()
+        onRequestFastFollow()
         updateWindow()
     }
     @objc private func applicationChanged(_ notification: Notification) {
         if notification.name == NSWorkspace.didActivateApplicationNotification { recordFocusDisplay() }
         guard model.followCodex else { return }
         forceHostDiscovery = true; needsHostOrder = true
+        boostFollowCadence()
+        onRequestFastFollow()
         readStageManager()
         let changed = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         let isHost = changed?.bundleIdentifier == profile.hostBundleID
@@ -369,7 +410,7 @@ final class CompanionController: NSObject, NSMenuDelegate {
         selectedHostNumber = nil
         return nil
     }
-    private func updateWindow() {
+    func updateWindow() {
         guard model != nil, panel != nil else { return }
         if runtimeProbe {
             let now = ProcessInfo.processInfo.systemUptime
@@ -407,6 +448,7 @@ final class CompanionController: NSObject, NSMenuDelegate {
             let level = WindowFollowPolicy.level(hostActive: codexFrontmost, companionActive: companionActive)
             if panel.level != level { panel.level = level; needsHostOrder = true }
             if let (rect, number) = host {
+                if hostRect != rect { boostFollowCadence(now: now) }
                 hostRect = rect
                 let desired: CGRect? = dragOrigin == nil
                     ? WidgetPlacement.followFrame(host: rect, size: size, x: model.x, y: model.y)

@@ -47,7 +47,8 @@ export async function runGuiWorker({readUsage,resolveCodexExecutable,pluginVersi
       }
     }
   }
-  const refresh=createRefreshQueue(async()=>{
+  const quotaEnabled=typeof readUsage==='function';
+  const refresh=quotaEnabled?createRefreshQueue(async()=>{
     const batch=readPendingRequests(config.dataDir);
     try{
       const next=await readUsage(resolveCodexExecutable(config.codexPath),{onAccount:accountKey=>{
@@ -55,7 +56,7 @@ export async function runGuiWorker({readUsage,resolveCodexExecutable,pluginVersi
       }});
       save(mergeUsageSnapshot(snapshot,next));completeRequests(config.dataDir,batch,snapshot);lastRefresh=Date.now();
     }finally{cleanRefreshResults(config.dataDir);}
-  },{onError:()=>publish({type:'error',error:'额度暂时不可用，请稍后刷新。'})});
+  },{onError:()=>publish({type:'error',error:'额度暂时不可用，请稍后刷新。'})}):{busy:false,lastRefresh:0,request:async()=>{}};
   atomicJson(healthFile,{...lock.owner,version:pluginVersion,handoffProtocol:1,transport:'stdio',at:Date.now(),busy:false,lastRefresh:0});
   const watch=fs.watch(config.dataDir,(_event,name)=>{
     if(name===null||['stop.flag','refresh.flag',handoffName,'refresh-requests'].includes(String(name)))dirty=true;
@@ -84,9 +85,9 @@ export async function runGuiWorker({readUsage,resolveCodexExecutable,pluginVersi
       try{
         const message=JSON.parse(line);
         if(message.type==='presence'){
-          visible=message.visible===true;const next=visible&&message.quotaVisible===true;
+          visible=message.visible===true;const next=quotaEnabled&&visible&&message.quotaVisible===true;
           if(next&&!quotaVisible&&Date.now()-refresh.lastRefresh>=60000)void refresh.request();quotaVisible=next;
-        }else if(message.type==='refresh')void refresh.request();
+        }else if(message.type==='refresh'){if(quotaEnabled)void refresh.request();}
         else if(message.type==='refreshUsage')void runUsageScan(true);
       }catch{}
     }
