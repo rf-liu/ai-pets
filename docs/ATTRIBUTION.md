@@ -1,6 +1,6 @@
 # 来源与许可
 
-项目名称：AI 桌宠（ai-pets）。版本：0.2.12。
+项目名称：AI 桌宠（ai-pets）。版本：0.2.13。
 
 ## 程序与接入参考
 
@@ -11,6 +11,7 @@
 - **Claude-Niang**：[Gryphus-Triune/Claude-Niang](https://github.com/Gryphus-Triune/Claude-Niang)。旧版 Claude 半身造型参考。未启用其桌面账号额度查询逻辑。
 - **Claudia 16 表情立绘**：基于 [kirito1207/claudia-pet](https://github.com/kirito1207/claudia-pet) / CrossPet 整理调色，按 [CC BY-NC-SA 4.0](../gpt-niang-usage/assets/CLAUDIA-ARTWORK-LICENSE.md) 保留署名与非商业相同方式共享声明。
 - **LiteLLM 公开价格表**：[BerriAI/litellm](https://github.com/BerriAI/litellm) 维护的公开 `model_prices_and_context_window.json`（MIT），仅每日一次纯 GET 下载用于估算官方 API 折算金额，不携带任何用户标识。
+- **CC Switch**：[farion1231/cc-switch](https://github.com/farion1231/cc-switch)（MIT License，Copyright (c) 2025 Jason Young）。本项目的本地会话用量解析与计价逻辑参考并适配其开源实现：Antigravity 多根目录发现、`transcript_full.jsonl` 优先读取、分叉/`/btw` 跨会话重复步骤过滤（`source_session`）、Orchestrator 模型还原、Claude 全局跨文件 `message.id` 去重、尾部指纹增量游标及 1 小时缓存写入计价（`runtime/gemini-usage-stats.mjs`、`runtime/claude-usage-stats.mjs`、`runtime/model-pricing.mjs`）。
 
 ## 图片与声音
 

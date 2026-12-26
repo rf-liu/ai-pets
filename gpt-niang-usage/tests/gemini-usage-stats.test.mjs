@@ -55,8 +55,8 @@ function makeGenBlob({
   if(outputTokens)usageParts.push(varintField(3,outputTokens));
   if(cacheWriteTokens)usageParts.push(varintField(4,cacheWriteTokens));
   if(cacheReadTokens)usageParts.push(varintField(5,cacheReadTokens));
-  if(responseOutputTokens)usageParts.push(varintField(9,responseOutputTokens));
-  if(thinkingOutputTokens)usageParts.push(varintField(10,thinkingOutputTokens));
+  if(thinkingOutputTokens)usageParts.push(varintField(9,thinkingOutputTokens));
+  if(responseOutputTokens)usageParts.push(varintField(10,responseOutputTokens));
   const chatParts=[];
   if(fakeMessagePaddingBytes>0)chatParts.push(bytesField(2,Buffer.alloc(fakeMessagePaddingBytes,0x41)));
   chatParts.push(varintField(3,modelEnum));
@@ -462,6 +462,16 @@ test('tiered >200k pricing and canonical model normalization work cleanly',()=>{
   assert.deepEqual(canonicalizeModel('gemini-pro-orchestrator','Orchestrator (Carbon)'),{
     modelId:'gemini-pro-orchestrator',displayName:'Orchestrator (Carbon)'
   });
+  assert.deepEqual(canonicalizeModel('gemini-4-neon-control','Gemini Neon (XHigh)'),{
+    modelId:'gemini-4-neon',displayName:'Gemini Neon'
+  });
+  assert.deepEqual(canonicalizeModel('gemini-4-helium','Gemini 4 Helium (High)'),{
+    modelId:'gemini-helium',displayName:'Gemini 4 Helium'
+  });
+  assert.ok(lookupModelPrice({'gemini/gemini-4-neon':{in:3e-6,out:1.5e-5,cr:1.5e-7}},'gemini-4-neon-control'));
+  assert.ok(lookupModelPrice({'gemini/gemini-4-neon':{in:3e-6,out:1.5e-5,cr:1.5e-7}},'gemini-pro-orchestrator-neon'));
+  assert.ok(lookupModelPrice({'gemini/gemini-4-hydrogen':{in:1.5e-6,out:7.5e-6,cr:7.5e-8}},'gemini-flash-worker-agy'));
+  assert.ok(lookupModelPrice({'gemini/gemini-helium':{in:1.5e-6,out:7.5e-6,cr:7.5e-8}},'gemini-4-helium'));
   const price={in:0.00000125,out:0.00001,cr:0.0000003125,in200k:0.0000025,out200k:0.000015};
   // 100k standard in + 300k >200k in + 10k >200k out
   const cost=computeTokenCost({
@@ -484,7 +494,7 @@ test('gui-worker refreshUsage triggers immediate usage scan while quota refresh 
   const nowDate=new Date();
   const todayDate=`${nowDate.getFullYear()}-${String(nowDate.getMonth()+1).padStart(2,'0')}-${String(nowDate.getDate()).padStart(2,'0')}`;
   const cachedSummary={
-    version:2,updatedAt:nowDate.getTime(),todayDate,
+    version:3,updatedAt:nowDate.getTime(),todayDate,
     disclaimer:'test',pricingUpdatedAt:Date.now(),pricingSource:'litellm',pricingStale:false,
     today:{totalTokens:1234,inputTokens:1000,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:234,responseOutputTokens:234,thinkingOutputTokens:0,calls:1,estimatedCostUsd:0.01,hasUnknownPrice:false,topModels:[],models:[]},
     last3Days:{totalTokens:1234,inputTokens:1000,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:234,responseOutputTokens:234,thinkingOutputTokens:0,calls:1,estimatedCostUsd:0.01,hasUnknownPrice:false,topModels:[],models:[]},
@@ -500,6 +510,7 @@ test('gui-worker refreshUsage triggers immediate usage scan while quota refresh 
   `);
   fs.writeFileSync(path.join(root,'runtime/gemini-usage-stats.mjs'),`
     import fs from 'node:fs'; import path from 'node:path'; import {fileURLToPath} from 'node:url';
+    export const USAGE_CACHE_VERSION=3;
     export const USAGE_SCAN_INTERVAL_MS=${USAGE_SCAN_INTERVAL_MS};
     export function loadSavedUsageStats(dir){return JSON.parse(fs.readFileSync(path.join(dir,'usage-stats.json'),'utf8'));}
     if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
@@ -534,4 +545,165 @@ test('gui-worker refreshUsage triggers immediate usage scan while quota refresh 
   await wait(()=>messages.some(m=>m.type==='usageStats'&&m.stats.today.totalTokens===9999));
   const invocations=fs.readFileSync(scanLog,'utf8').trim().split('\n').map(l=>JSON.parse(l));
   assert.deepEqual(invocations,[{force:true}]);
+});
+
+function makeNativeStepMeta({epochMs,input=0,billedOutput=0,cacheWrite=0,cacheRead=0,thinking=0,responseOutput=null,genIndex=null,sourceSession=''}={}){
+  const parts=[];
+  if(epochMs){
+    const seconds=Math.floor(epochMs/1000);
+    const nanos=Math.round((epochMs-seconds*1000)*1e6);
+    parts.push(bytesField(1,Buffer.concat([varintField(1,seconds),varintField(2,nanos)])));
+  }
+  if(input||billedOutput||cacheWrite||cacheRead||thinking||responseOutput!==null){
+    const u=[];
+    if(input)u.push(varintField(2,input));
+    if(billedOutput)u.push(varintField(3,billedOutput));
+    if(cacheWrite)u.push(varintField(4,cacheWrite));
+    if(cacheRead)u.push(varintField(5,cacheRead));
+    if(thinking)u.push(varintField(9,thinking));
+    if(responseOutput!==null)u.push(varintField(10,responseOutput));
+    parts.push(bytesField(9,Buffer.concat(u)));
+  }
+  if(genIndex!==null||sourceSession){
+    const g=[];
+    if(genIndex)g.push(varintField(3,genIndex));
+    if(sourceSession)g.push(strField(4,sourceSession));
+    parts.push(bytesField(20,Buffer.concat(g)));
+  }
+  return Buffer.concat(parts);
+}
+
+function createNativeAgyDb(file,{steps=[],gens=[],leaveOpenWal=false}={}){
+  const db=new DatabaseSync(file);
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB); CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE trajectory_meta(trajectory_type INTEGER);');
+  const insStep=db.prepare('INSERT INTO steps(idx, step_type, status, metadata) VALUES (?, ?, ?, ?)');
+  for(const s of steps)insStep.run(s.idx,s.stepType??15,s.status??3,s.metadata);
+  const insGen=db.prepare('INSERT INTO gen_metadata(idx, data) VALUES (?, ?)');
+  for(const g of gens)insGen.run(g.idx,g.data);
+  if(!leaveOpenWal){
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    db.close();
+    for(const suffix of ['-wal','-shm']){try{fs.unlinkSync(file+suffix);}catch{}}
+    return null;
+  }
+  return db;
+}
+
+test('transcript_full.jsonl covers /btw side questions, excludes forked source_session steps, resolves Orchestrator/control models, and scans ACP/IDE roots',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'pet-agy-ccswitch-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const dataDir=path.join(root,'data');
+  const desktopBase=path.join(root,'antigravity');
+  const acpBase=path.join(root,'antigravity-acp');
+  fs.mkdirSync(dataDir,{recursive:true});
+
+  const now=new Date(2026,11,26,12,0,0).getTime();
+  const parentId='11111111-1111-1111-1111-111111111111';
+  const btwForkId='22222222-2222-2222-2222-222222222222';
+  const acpDbOnlyId='33333333-3333-3333-3333-333333333333';
+
+  const writeTranscript=(base,id,lines)=>{
+    const dir=path.join(base,'brain',id,'.system_generated','logs');
+    fs.mkdirSync(dir,{recursive:true});
+    const f=path.join(dir,'transcript_full.jsonl');
+    fs.writeFileSync(f,lines.map(l=>JSON.stringify(l)).join('\n')+'\n','utf8');
+    fs.utimesSync(f,new Date(now-1000),new Date(now-1000));
+    return f;
+  };
+
+  fs.mkdirSync(path.join(desktopBase,'conversations'),{recursive:true});
+  fs.mkdirSync(path.join(acpBase,'conversations'),{recursive:true});
+
+  // 1) Parent session: step 1 uses Orchestrator (resolved via native DB field 19 -> gemini-4-neon),
+  //    step 3 uses gemini-flash-worker-agy (-> gemini-4-hydrogen), step 5 uses USER_INPUT Model Selection fallback.
+  writeTranscript(desktopBase,parentId,[
+    {step_index:0,type:'USER_INPUT',content:'<USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini 4 Neon (XHigh).</USER_SETTINGS_CHANGE>'},
+    {step_index:1,type:'PLANNER_RESPONSE',status:'DONE',model:'gemini-pro-orchestrator-neon',created_at:new Date(now-60000).toISOString(),input_tokens:100000,output_tokens:10000,cache_read_tokens:500000},
+    {step_index:3,type:'PLANNER_RESPONSE',status:'DONE',model:'gemini-flash-worker-agy',created_at:new Date(now-50000).toISOString(),input_tokens:50000,output_tokens:5000,cache_read_tokens:0},
+    {step_index:5,type:'PLANNER_RESPONSE',status:'DONE',created_at:new Date(now-40000).toISOString(),input_tokens:200000,output_tokens:20000,cache_read_tokens:0}
+  ]);
+  createNativeAgyDb(path.join(desktopBase,'conversations',parentId+'.db'),{
+    steps:[
+      {idx:1,metadata:makeNativeStepMeta({epochMs:now-60000,genIndex:0,sourceSession:parentId})},
+      {idx:3,metadata:makeNativeStepMeta({epochMs:now-50000,genIndex:1,sourceSession:parentId})},
+      {idx:5,metadata:makeNativeStepMeta({epochMs:now-40000,genIndex:2,sourceSession:parentId})}
+    ],
+    gens:[
+      {idx:0,data:makeGenBlob({responseModel:'gemini-pro-orchestrator-neon',modelDisplayName:'Orchestrator (Neon)'})},
+      {idx:1,data:makeGenBlob({responseModel:'gemini-flash-worker-agy',modelDisplayName:'Gemini Flash'})},
+      {idx:2,data:makeGenBlob({responseModel:'gemini-4-neon-control',modelDisplayName:'Gemini Neon (XHigh)'})}
+    ]
+  });
+
+  // 2) /btw forked session: replays parent step 1 (source_session = parentId -> MUST BE SKIPPED!),
+  //    has a rolled-back step 9 first written as PLANNER_RESPONSE then overwritten by GENERIC (-> MUST BE EVICTED!),
+  //    plus its own new /btw step 10 (source_session = btwForkId -> MUST BE COUNTED!).
+  writeTranscript(desktopBase,btwForkId,[
+    {step_index:1,type:'PLANNER_RESPONSE',status:'DONE',model:'gemini-4-neon-xhigh',created_at:new Date(now-60000).toISOString(),input_tokens:100000,output_tokens:10000,cache_read_tokens:500000},
+    {step_index:9,type:'PLANNER_RESPONSE',status:'DONE',model:'gemini-4-neon-xhigh',created_at:new Date(now-35000).toISOString(),input_tokens:88888,output_tokens:8888,cache_read_tokens:0},
+    {step_index:9,type:'GENERIC',status:'DONE',created_at:new Date(now-34000).toISOString(),content:'rolled back tool step'},
+    {step_index:10,type:'PLANNER_RESPONSE',status:'DONE',model:'gemini-4-neon-xhigh',created_at:new Date(now-30000).toISOString(),input_tokens:300000,output_tokens:30000,cache_read_tokens:0}
+  ]);
+  createNativeAgyDb(path.join(desktopBase,'conversations',btwForkId+'.db'),{
+    steps:[
+      {idx:1,metadata:makeNativeStepMeta({epochMs:now-60000,input:100000,billedOutput:10000,cacheRead:500000,genIndex:0,sourceSession:parentId})},
+      {idx:10,metadata:makeNativeStepMeta({epochMs:now-30000,input:300000,billedOutput:30000,genIndex:1,sourceSession:btwForkId})}
+    ],
+    gens:[
+      {idx:0,data:makeGenBlob({responseModel:'gemini-4-neon-control',modelDisplayName:'Gemini Neon (XHigh)'})},
+      {idx:1,data:makeGenBlob({responseModel:'gemini-4-neon-control',modelDisplayName:'Gemini Neon (XHigh)'})}
+    ]
+  });
+
+  // 3) ACP DB-only session (no transcript_full.jsonl) with an active uncheckpointed WAL!
+  const acpDbPath=path.join(acpBase,'conversations',acpDbOnlyId+'.db');
+  const openWalDb=createNativeAgyDb(acpDbPath,{
+    steps:[
+      {idx:1,metadata:makeNativeStepMeta({epochMs:now-20000,input:40000,billedOutput:4000,cacheRead:0,thinking:1000,responseOutput:3000,genIndex:0,sourceSession:acpDbOnlyId})},
+      // Foreign step in DB-only session must also be skipped!
+      {idx:2,metadata:makeNativeStepMeta({epochMs:now-20000,input:999999,billedOutput:99999,genIndex:0,sourceSession:parentId})}
+    ],
+    gens:[
+      {idx:0,data:makeGenBlob({responseModel:'gemini-4-neon-control',modelDisplayName:'Gemini Neon (XHigh)'})}
+    ],
+    leaveOpenWal:true
+  });
+  t.after(()=>{try{openWalDb?.close();}catch{}});
+
+  const pricing={
+    ...SAMPLE_PRICING,
+    'gemini/gemini-4-hydrogen':{input_cost_per_token:0.0000015,output_cost_per_token:0.0000075,cache_read_input_token_cost:0.000000075,mode:'chat'}
+  };
+
+  const res=await scanAntigravityUsage({
+    dataDir,
+    now,
+    force:true,
+    agyRoots:[{baseDir:desktopBase,src:'d'},{baseDir:acpBase,src:'a'}],
+    listTrajectories:null,
+    rpc:null,
+    fetchImpl:mockFetch(pricing)
+  });
+
+  // Total calls = parent(3) + btwFork(1, skipped foreign step 1!) + acpDbOnly(1, skipped foreign step 2!) = 5!
+  assert.equal(res.summary.today.calls,5);
+  const neon=res.summary.today.models.find(m=>m.modelId==='gemini-4-neon');
+  const hydro=res.summary.today.models.find(m=>m.modelId==='gemini-4-hydrogen');
+  assert.ok(neon,'gemini-4-neon resolved cleanly from Orchestrator, -control, and transcript');
+  assert.ok(hydro,'gemini-flash-worker-agy resolved cleanly to gemini-4-hydrogen');
+  assert.equal(neon.calls,4);
+  assert.equal(neon.inputTokens,100000+200000+300000+40000);
+  assert.equal(neon.outputTokens,10000+20000+30000+4000);
+  assert.equal(neon.cacheReadTokens,500000);
+  assert.equal(neon.priceKnown,true);
+  assert.equal(hydro.calls,1);
+  assert.equal(hydro.inputTokens,50000);
+  assert.equal(hydro.outputTokens,5000);
+  assert.equal(hydro.priceKnown,true);
+  assert.equal(res.summary.today.hasUnknownPrice,false);
+  // Exact cost:
+  //   neon: 0.64M * $3 + 0.064M * $15 + 0.5M * $0.15 = $1.92 + $0.96 + $0.075 = $2.955
+  //   hydro: 0.05M * $1.5 + 0.005M * $7.5 = $0.075 + $0.0375 = $0.1125
+  //   total = $3.0675
+  assert.equal(res.summary.today.estimatedCostUsd,3.0675);
 });

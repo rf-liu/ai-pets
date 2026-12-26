@@ -122,7 +122,9 @@ export async function runGuiWorker({readUsage,resolveCodexExecutable,pluginVersi
       publish({type:'usageStats',stats:cached});
     }
     const now=Date.now();
-    if(!cached?.updatedAt||!cached.last3Days||!cached.last30Days||now-cached.updatedAt>=usageIntervalMs||cached.todayDate!==currentLocalDay(now)){
+    const expectedVersion=Number.isSafeInteger(usageStats.cacheVersion)?usageStats.cacheVersion:0;
+    const versionOutdated=expectedVersion>0&&Number(cached?.version??0)<expectedVersion;
+    if(!cached?.updatedAt||!cached.last3Days||!cached.last30Days||versionOutdated||now-cached.updatedAt>=usageIntervalMs||cached.todayDate!==currentLocalDay(now)){
       void runUsageScan(false);
     }
   }

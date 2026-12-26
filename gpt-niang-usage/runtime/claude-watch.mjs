@@ -12,7 +12,7 @@ import {createPipeRefreshHandler} from './worker-ipc.mjs';
 import {pluginVersion} from './metadata.mjs';
 
 import {runGuiWorker} from './gui-worker.mjs';
-import {loadSavedUsageStats,USAGE_SCAN_INTERVAL_MS} from './claude-usage-stats.mjs';
+import {loadSavedUsageStats,USAGE_CACHE_VERSION,USAGE_SCAN_INTERVAL_MS} from './claude-usage-stats.mjs';
 const execFileAsync=promisify(execFile);
 const statsScript=fileURLToPath(new URL('./claude-usage-stats.mjs',import.meta.url));
 async function runIsolatedUsageScan({dataDir,force}){
@@ -26,7 +26,7 @@ if(process.env.AI_PETS_GUI_STDIO==='1'){
   // stdio worker runs only local read-only Code/Cowork usage stats.
   await runGuiWorker({
     readUsage:null,resolveCodexExecutable,pluginVersion,
-    usageStats:{loadSaved:loadSavedUsageStats,scan:runIsolatedUsageScan,intervalMs:USAGE_SCAN_INTERVAL_MS}
+    usageStats:{loadSaved:loadSavedUsageStats,scan:runIsolatedUsageScan,intervalMs:USAGE_SCAN_INTERVAL_MS,cacheVersion:USAGE_CACHE_VERSION}
   });
 }else{
 const config=readJson(process.argv[2]);

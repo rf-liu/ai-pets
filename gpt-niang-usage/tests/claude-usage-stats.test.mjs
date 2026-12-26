@@ -43,8 +43,13 @@ function makeAssistantLine({
   input=100,
   cacheRead=1000,
   cacheWrite=500,
-  output=50
+  cacheWrite1h=0,
+  output=50,
+  stopReason=null
 }){
+  const cacheCreation=cacheWrite1h>0
+    ?{ephemeral_5m_input_tokens:Math.max(0,cacheWrite-cacheWrite1h),ephemeral_1h_input_tokens:cacheWrite1h}
+    :undefined;
   return JSON.stringify({
     type:'assistant',
     timestamp:new Date(ts).toISOString(),
@@ -52,10 +57,12 @@ function makeAssistantLine({
     message:{
       id:msgId,
       model,
+      ...(stopReason!==null?{stop_reason:stopReason}:{}),
       usage:{
         input_tokens:input,
         cache_read_input_tokens:cacheRead,
         cache_creation_input_tokens:cacheWrite,
+        ...(cacheCreation?{cache_creation:cacheCreation}:{}),
         output_tokens:output
       }
     }
@@ -207,7 +214,7 @@ test('claude-watch stdio worker serves usageStats and refreshUsage without ever 
   const nowDate=new Date();
   const todayDate=`${nowDate.getFullYear()}-${String(nowDate.getMonth()+1).padStart(2,'0')}-${String(nowDate.getDate()).padStart(2,'0')}`;
   const period=totalTokens=>({totalTokens,inputTokens:totalTokens,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:0,responseOutputTokens:0,thinkingOutputTokens:0,calls:1,estimatedCostUsd:0.01,hasUnknownPrice:false,topModels:[],models:[]});
-  const cached={version:2,updatedAt:nowDate.getTime(),todayDate,disclaimer:'test',pricingUpdatedAt:nowDate.getTime(),pricingSource:'litellm',pricingStale:false,today:period(1234),last3Days:period(1234),last7Days:period(1234),last30Days:period(1234)};
+  const cached={version:3,updatedAt:nowDate.getTime(),todayDate,disclaimer:'test',pricingUpdatedAt:nowDate.getTime(),pricingSource:'litellm',pricingStale:false,today:period(1234),last3Days:period(1234),last7Days:period(1234),last30Days:period(1234)};
   fs.writeFileSync(path.join(dataDir,USAGE_STATS_FILENAME),JSON.stringify(cached));
   // Fail loudly if claude-usage.mjs readUsage is ever invoked.
   fs.writeFileSync(path.join(root,'runtime/claude-usage.mjs'),`
@@ -217,6 +224,7 @@ test('claude-watch stdio worker serves usageStats and refreshUsage without ever 
   `);
   fs.writeFileSync(path.join(root,'runtime/claude-usage-stats.mjs'),`
     import fs from 'node:fs'; import path from 'node:path'; import {fileURLToPath} from 'node:url';
+    export const USAGE_CACHE_VERSION=3;
     export const USAGE_SCAN_INTERVAL_MS=${USAGE_SCAN_INTERVAL_MS};
     export function loadSavedUsageStats(dir){return JSON.parse(fs.readFileSync(path.join(dir,'usage-stats.json'),'utf8'));}
     if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
@@ -245,4 +253,115 @@ test('claude-watch stdio worker serves usageStats and refreshUsage without ever 
   child.stdin.write(JSON.stringify({type:'refreshUsage'})+'\n');
   await wait(()=>messages.some(m=>m.type==='usageStats'&&m.stats.today.totalTokens===7777));
   assert.equal(messages.some(m=>m.type==='snapshot'),false);
+});
+
+test('deduplicates forked Claude sessions globally across files and bills 1h ephemeral cache writes at 1.6x 5m rate',async t=>{
+  const {dataDir,projectsRoot,coworkRoot}=makeWorkspace(t);
+  const now=new Date(2026,11,26,12,0,0).getTime();
+  const projDir=path.join(projectsRoot,'-Users-yun-project');
+  const wfDir=path.join(projDir,'parent-session','subagents','workflows','wf_1');
+  const tmpDir=path.join(projectsRoot,'-private-tmp-claude-501-scratchpad');
+  fs.mkdirSync(wfDir,{recursive:true});
+  fs.mkdirSync(tmpDir,{recursive:true});
+
+  // Parent session has msg_shared (with 1h cache write = 1,000,000 tokens -> $8.00 at Opus 5.5 2x input!)
+  // and a non-assistant line carrying a decoy usage payload that MUST be ignored.
+  const sharedLine=makeAssistantLine({
+    ts:now-60000,msgId:'msg_shared',requestId:'req_shared',model:'claude-opus-5-5',
+    input:0,cacheRead:0,cacheWrite:1000000,cacheWrite1h:1000000,output:0,stopReason:'end_turn'
+  });
+  const decoyProgress=JSON.stringify({
+    type:'progress',timestamp:new Date(now-55000).toISOString(),
+    message:{id:'msg_decoy',model:'claude-opus-5-5',usage:{input_tokens:999999,output_tokens:999999}}
+  })+'\n';
+  fs.writeFileSync(path.join(projDir,'parent.jsonl'),sharedLine+decoyProgress,'utf8');
+
+  // Two forked sessions copy msg_shared (one even with a stale partial chunk) + 1 unique turn each.
+  const stalePartialShared=makeAssistantLine({
+    ts:now-60000,msgId:'msg_shared',requestId:null,model:'claude-opus-5-5',
+    input:0,cacheRead:0,cacheWrite:1000000,cacheWrite1h:1000000,output:0,stopReason:null
+  });
+  // Fork 1 adds a mixed 5m (400k -> $2.00) + 1h (600k -> $4.80) cache write turn = $6.80.
+  const fork1New=makeAssistantLine({
+    ts:now-40000,msgId:'msg_fork1',requestId:'req_fork1',model:'claude-opus-5-5',
+    input:0,cacheRead:0,cacheWrite:1000000,cacheWrite1h:600000,output:0,stopReason:'end_turn'
+  });
+  fs.writeFileSync(path.join(projDir,'fork-1.jsonl'),sharedLine+fork1New,'utf8');
+  fs.writeFileSync(path.join(projDir,'fork-2.jsonl'),stalePartialShared,'utf8');
+
+  // Workflow depth-6 subagent with short-lived message_start only (stop_reason=null, cacheRead=1M -> $0.20).
+  const wfLine=makeAssistantLine({
+    ts:now-30000,msgId:'msg_wf',requestId:null,model:'claude-opus-5-5',
+    input:0,cacheRead:1000000,cacheWrite:0,cacheWrite1h:0,output:1,stopReason:null
+  });
+  fs.writeFileSync(path.join(wfDir,'agent-wf.jsonl'),wfLine,'utf8');
+
+  // Scratchpad temporary workspace turn (in=100k -> $0.40, out=10k -> $0.20 => $0.60).
+  const tmpLine=makeAssistantLine({
+    ts:now-20000,msgId:'msg_tmp',requestId:'req_tmp',model:'claude-opus-5-5',
+    input:100000,cacheRead:0,cacheWrite:0,cacheWrite1h:0,output:10000,stopReason:'end_turn'
+  });
+  fs.writeFileSync(path.join(tmpDir,'scratch.jsonl'),tmpLine,'utf8');
+
+  const res=await scanClaudeUsage({
+    dataDir,now,force:true,roots:[projectsRoot,coworkRoot],fetchImpl:mockFetch(SAMPLE_PRICING)
+  });
+
+  // Exactly 4 unique billable calls (msg_shared counted ONCE, decoy ignored, wf + scratchpad included!).
+  assert.equal(res.summary.today.calls,4);
+  assert.equal(res.summary.today.cacheWriteTokens,2000000);
+  assert.equal(res.summary.today.cacheReadTokens,1000000);
+  assert.equal(res.summary.today.inputTokens,100000);
+  assert.equal(res.summary.today.outputTokens,10001);
+  // Cost: msg_shared ($8.00) + msg_fork1 ($2.00 + $4.80 = $6.80) + msg_wf ($0.20 + $0.00002) + msg_tmp ($0.40 + $0.20 = $0.60) = $15.60002
+  assert.equal(res.summary.today.estimatedCostUsd,15.60002);
+});
+
+test('handles incomplete trailing JSONL line, external file rewrite, and legacy v2 JSON cache upgrade',async t=>{
+  const {dataDir,projectsRoot,coworkRoot}=makeWorkspace(t);
+  const now=new Date(2026,11,26,14,0,0).getTime();
+  // Seed obsolete v2 JSON cache + summary to verify automatic v3 backfill & cleanup.
+  fs.writeFileSync(path.join(dataDir,'usage-stats-cache.json'),JSON.stringify({version:2,windowDays:30,labels:{},files:{}}));
+  fs.writeFileSync(path.join(dataDir,USAGE_STATS_FILENAME),JSON.stringify({
+    version:2,updatedAt:now-1000,todayDate:'2026-12-26',disclaimer:'old',
+    today:{totalTokens:0,inputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:0,responseOutputTokens:0,thinkingOutputTokens:0,calls:0,estimatedCostUsd:0,hasUnknownPrice:false,topModels:[],models:[]},
+    last3Days:{totalTokens:0,inputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:0,responseOutputTokens:0,thinkingOutputTokens:0,calls:0,estimatedCostUsd:0,hasUnknownPrice:false,topModels:[],models:[]},
+    last7Days:{totalTokens:0,inputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:0,responseOutputTokens:0,thinkingOutputTokens:0,calls:0,estimatedCostUsd:0,hasUnknownPrice:false,topModels:[],models:[]},
+    last30Days:{totalTokens:0,inputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,outputTokens:0,responseOutputTokens:0,thinkingOutputTokens:0,calls:0,estimatedCostUsd:0,hasUnknownPrice:false,topModels:[],models:[]}
+  }));
+
+  const file=path.join(projectsRoot,'active.jsonl');
+  const line1=makeAssistantLine({ts:now-5000,msgId:'m_tail1',input:100,cacheRead:0,cacheWrite:0,output:20,stopReason:'end_turn'});
+  const line2Full=makeAssistantLine({ts:now-4000,msgId:'m_tail2',input:200,cacheRead:0,cacheWrite:0,output:30,stopReason:'end_turn'});
+  // Write line1 + a truncated half-line (no newline yet).
+  fs.writeFileSync(file,line1+line2Full.slice(0,40),'utf8');
+  fs.utimesSync(file,new Date(now-4000),new Date(now-4000));
+
+  // Even with force=false within 1h, v2 -> v3 upgrade triggers backfill!
+  const first=await scanClaudeUsage({
+    dataDir,now,force:false,roots:[projectsRoot,coworkRoot],fetchImpl:mockFetch(SAMPLE_PRICING)
+  });
+  assert.equal(first.scanned,true);
+  assert.equal(first.summary.today.calls,1);
+  assert.equal(first.summary.today.totalTokens,120);
+  assert.equal(fs.existsSync(path.join(dataDir,'usage-stats-cache.json')),false,'legacy v2 JSON cache removed');
+
+  // Complete line2 + newline -> next scan resumes right at line2 start (not skipping it!).
+  fs.appendFileSync(file,line2Full.slice(40),'utf8');
+  fs.utimesSync(file,new Date(now-1000),new Date(now-1000));
+  const second=await scanClaudeUsage({
+    dataDir,now:now+1000,force:true,roots:[projectsRoot,coworkRoot],fetchImpl:mockFetch(SAMPLE_PRICING)
+  });
+  assert.equal(second.summary.today.calls,2);
+  assert.equal(second.summary.today.totalTokens,120+230);
+
+  // External in-place rewrite (same or larger size, different prefix bytes) -> tail fingerprint detects rewrite without double-counting m_tail1/m_tail2.
+  const line3=makeAssistantLine({ts:now+2000,msgId:'m_tail3',input:300,cacheRead:0,cacheWrite:0,output:40,stopReason:'end_turn'});
+  fs.writeFileSync(file,JSON.stringify({type:'system',note:'rewritten-prefix-padding-0123456789'})+'\n'+line1+line2Full+line3,'utf8');
+  fs.utimesSync(file,new Date(now+2000),new Date(now+2000));
+  const third=await scanClaudeUsage({
+    dataDir,now:now+3000,force:true,roots:[projectsRoot,coworkRoot],fetchImpl:mockFetch(SAMPLE_PRICING)
+  });
+  assert.equal(third.summary.today.calls,3);
+  assert.equal(third.summary.today.totalTokens,120+230+340);
 });
